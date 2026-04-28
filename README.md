@@ -34,3 +34,10 @@ The extension currently points to `http://localhost:3000/api` in `extension/conf
 - Focus on the Chrome extension and the interaction data flow.
 - Bluesky is a third-party SPA, so fixes should be robust to layout changes and DOM updates.
 - If you change the data model, briefly explain whether you are storing click events, latest user state, or both.
+
+## Interaction Data Model
+
+- The extension sends append-only interaction events with a stable `event_id`.
+- The backend stores these in `interaction_events` (idempotent by `event_id`) to preserve raw click history.
+- The backend also upserts `interaction_states` for toggle actions (`like`, `repost`, `bookmark`) so net state is queryable without inflating engagement.
+- A like then unlike remains two raw events, but latest state is `current_state: false`.

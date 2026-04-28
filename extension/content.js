@@ -40,15 +40,15 @@ const DATA_COLLECTION = {
 const GLOBAL_TRACKED_POSTS = new Set();
 
 const INTERACTION_DEBOUNCE = new Map();
-const DEBOUNCE_TIME = 1000; // 1 second
+const DEBOUNCE_TIME = 200; // Prevent duplicate click firing
 
-function shouldRecordGlobalInteraction(postId, actionType) {
-  const key = `${postId}-${actionType}`;
+function shouldRecordGlobalInteraction(postId, interactionFamily) {
+  const key = `${postId}-${interactionFamily}`;
   const now = Date.now();
   const lastTime = INTERACTION_DEBOUNCE.get(key);
   
   if (lastTime && (now - lastTime) < DEBOUNCE_TIME) {
-    console.log(`[DEBOUNCE] Skipping: ${actionType} on ${postId.substring(0, 8)}`);
+    console.log(`[DEBOUNCE] Skipping: ${interactionFamily} on ${postId.substring(0, 8)}`);
     return false;
   }
   
@@ -69,6 +69,13 @@ setInterval(() => {
 // ========== Generate Session ID ==========
 function generateSessionId() {
   return 'session_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+}
+
+function generateEventId() {
+  if (globalThis.crypto?.randomUUID) {
+    return globalThis.crypto.randomUUID();
+  }
+  return `ff_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 // ========== Session Time Tracking ==========
@@ -264,7 +271,11 @@ window.addEventListener('beforeunload', () => {
 
 // ========== Save Data Entry ==========
 function saveDataEntry(entry) {
-  saveToBackend(entry);
+  const entryWithEventId = {
+    ...entry,
+    event_id: entry.event_id || generateEventId()
+  };
+  saveToBackend(entryWithEventId);
   
   if (BACKEND_CONFIG.keepLocalBackup) {
     try {
@@ -274,7 +285,7 @@ function saveDataEntry(entry) {
         if (chrome.runtime.lastError) return;
         
         let data = result.interactionData || [];
-        data.push(entry);
+        data.push(entryWithEventId);
         
         if (data.length > BACKEND_CONFIG.maxLocalEntries) {
           data = data.slice(-BACKEND_CONFIG.maxLocalEntries);
@@ -832,7 +843,12 @@ function stopNewsMode() {
     post.style.cursor = '';
     
     const overlay = post.querySelector('.ff-dim-overlay');
-    if (overlay) overlay.remove();
+    if (overlay) {
+      if (overlay._ffObserver) {
+        overlay._ffObserver.disconnect();
+      }
+      overlay.remove();
+    }
     
     const images = post.querySelectorAll('img.ff-dimmed-image');
     images.forEach(img => {
@@ -868,6 +884,46 @@ function getPostId(postElement) {
     hash = hash & hash; // Convert to 32bit integer
   }
   return 'post-' + Math.abs(hash);
+}
+
+function findPostRoot(contentElement) {
+  if (!contentElement) return null;
+
+  if (contentElement._ffResolvedRoot?.isConnected) {
+    return contentElement._ffResolvedRoot;
+  }
+
+  const directRoot =
+    contentElement.closest('[data-testid^="feedItem-by-"]') ||
+    contentElement.closest('[data-testid="postThreadItem"]') ||
+    contentElement.closest('article');
+
+  if (directRoot) {
+    contentElement._ffResolvedRoot = directRoot;
+    return directRoot;
+  }
+
+  let node = contentElement;
+  while (node && node !== document.body && node !== document.documentElement) {
+    const containsContent = !!node.querySelector?.('[data-testid="contentHider-post"]');
+    const containsAvatar = !!node.querySelector?.(
+      'a[href*="/profile/"] img, img[src*="avatar"], [data-testid*="avatar" i]'
+    );
+
+    if (containsContent && containsAvatar) {
+      contentElement._ffResolvedRoot = node;
+      return node;
+    }
+
+    if (node.tagName === 'MAIN') break;
+    node = node.parentElement;
+  }
+
+  const fallback = contentElement.parentElement?.parentElement || contentElement.parentElement;
+  if (fallback) {
+    contentElement._ffResolvedRoot = fallback;
+  }
+  return fallback;
 }
 
 // ========== Extract Post Data ==========
@@ -1020,29 +1076,46 @@ function isButtonActive(testId, button) {
       console.log(`  After: ${isActive ? 'active' : 'inactive'}`);
       
       let actionType = null;
+      let interactionFamily = null;
+      let isToggleAction = false;
       
       switch(testId) {
         case 'likeBtn':
           actionType = isActive ? 'like' : 'unlike';
+          interactionFamily = 'like';
+          isToggleAction = true;
           break;
         case 'repostBtn':
           actionType = isActive ? 'repost' : 'unrepost';
+          interactionFamily = 'repost';
+          isToggleAction = true;
           break;
         case 'postBookmarkBtn':
           actionType = isActive ? 'bookmark' : 'unbookmark';
+          interactionFamily = 'bookmark';
+          isToggleAction = true;
           break;
         case 'replyBtn':
           actionType = 'reply_open';
+          interactionFamily = 'reply';
           break;
         case 'postShareBtn':
           actionType = 'share';
+          interactionFamily = 'share';
           break;
         default:
           actionType = testId;
+          interactionFamily = 'other';
+      }
+
+      if (isToggleAction && wasActive === isActive) {
+        console.log(`No state change for ${interactionFamily}; skipping interaction log`);
+        return;
       }
       
-      if (actionType && shouldRecordGlobalInteraction(postId, actionType)) {
+      if (actionType && shouldRecordGlobalInteraction(postId, interactionFamily)) {
         logPostInteraction(postId, actionType, { 
+          interaction_family: interactionFamily,
           was_filtered: wasFiltered,
           previous_state: wasActive,
           new_state: isActive
@@ -1098,7 +1171,7 @@ function scanPosts() {
   let newTracking = 0;
   
   contentElements.forEach((contentElement) => {
-    const fullPost = contentElement.parentElement?.parentElement;
+    const fullPost = findPostRoot(contentElement);
     if (!fullPost) return;
     
     const postId = getPostId(fullPost);
@@ -1236,6 +1309,8 @@ function applyDimEffect(postElement, scores) {
   // create overlay
   const dimOverlay = document.createElement('div');
   dimOverlay.className = 'ff-dim-overlay';
+  dimOverlay.setAttribute('aria-hidden', 'true');
+  dimOverlay.setAttribute('role', 'presentation');
   dimOverlay.style.cssText = `
     position: absolute;
     top: 0;
@@ -1247,13 +1322,26 @@ function applyDimEffect(postElement, scores) {
     margin: 0;
     padding: 0;
     background: ${backgroundColor};
-    z-index: 10;
+    z-index: 2147483000;
     transition: all 0.3s ease;
     cursor: pointer;
     border-radius: inherit;
   `;
   
   postElement.appendChild(dimOverlay);
+
+  const maintainOverlayTopLayer = () => {
+    if (dimOverlay.isConnected && dimOverlay.parentElement === postElement && postElement.lastElementChild !== dimOverlay) {
+      postElement.appendChild(dimOverlay);
+    }
+  };
+
+  const overlayOrderObserver = new MutationObserver(() => {
+    maintainOverlayTopLayer();
+  });
+
+  overlayOrderObserver.observe(postElement, { childList: true });
+  dimOverlay._ffObserver = overlayOrderObserver;
   
   // lower iamges brightness 
   const images = postElement.querySelectorAll('img');
@@ -1299,6 +1387,7 @@ function applyDimEffect(postElement, scores) {
     } else {
       console.log('econd reveal - permanently revealed');
       dimOverlay.remove();
+      overlayOrderObserver.disconnect();
       postElement.classList.remove('ff-dimmed');
       postElement.removeEventListener('mouseleave', handleMouseLeave);
     }
